@@ -1,11 +1,14 @@
 package vn.rikkei.libra.loan;
 
 import java.time.LocalDate;
+import java.util.List;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import vn.rikkei.libra.book.Book;
 import vn.rikkei.libra.book.BookRepository;
+import vn.rikkei.libra.common.BadRequestException;
 import vn.rikkei.libra.common.BusinessException;
 import vn.rikkei.libra.common.ResourceNotFoundException;
 
@@ -15,6 +18,10 @@ public class LoanService {
 
     /** Mỗi lượt mượn được giữ sách 14 ngày. */
     public static final int LOAN_DAYS = 14;
+    /** Mỗi lượt gia hạn cộng thêm 7 ngày, tối đa 2 lần. */
+    public static final int RENEW_DAYS = 7;
+    public static final int MAX_RENEW_COUNT = 2;
+    private static final Set<String> VALID_STATUSES = Set.of("ACTIVE", "OVERDUE", "RETURNED");
 
     private final LoanRepository loanRepository;
     private final BookRepository bookRepository;
@@ -36,7 +43,7 @@ public class LoanService {
         loan.setReaderEmail(req.readerEmail().trim().toLowerCase());
         LocalDate today = LocalDate.now();
         loan.setBorrowedAt(today);
-        loan.setDueDate(today.plusWeeks(LOAN_DAYS));
+        loan.setDueDate(today.plusDays(LOAN_DAYS));
         return LoanResponse.from(loanRepository.save(loan));
     }
 
@@ -48,7 +55,50 @@ public class LoanService {
         }
         loan.setReturnedAt(LocalDate.now());
         Book book = loan.getBook();
-        book.setAvailableCopies(book.getAvailableCopies() - 1);
+        book.setAvailableCopies(book.getAvailableCopies() + 1);
         return LoanResponse.from(loan);
+    }
+
+    public LoanResponse renew(Long loanId) {
+        Loan loan = loanRepository.findById(loanId)
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy lượt mượn id=" + loanId));
+        if (loan.getReturnedAt() != null) {
+            throw new BusinessException(HttpStatus.CONFLICT, "ALREADY_RETURNED", "Lượt mượn này đã trả sách");
+        }
+        LocalDate today = LocalDate.now();
+        if (loan.getDueDate().isBefore(today)) {
+            throw new BusinessException(HttpStatus.CONFLICT, "OVERDUE", "Lượt mượn đã quá hạn, không thể gia hạn");
+        }
+        int currentRenew = loan.getRenewCount() == null ? 0 : loan.getRenewCount();
+        if (currentRenew >= MAX_RENEW_COUNT) {
+            throw new BusinessException(HttpStatus.CONFLICT, "RENEW_LIMIT", "Đã đạt giới hạn số lần gia hạn");
+        }
+        loan.setDueDate(loan.getDueDate().plusDays(RENEW_DAYS));
+        loan.setRenewCount(currentRenew + 1);
+        return LoanResponse.from(loan);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ReaderLoanResponse> getReaderLoans(String email, String status) {
+        String filterStatus = null;
+        if (status != null && !status.isBlank()) {
+            filterStatus = status.trim().toUpperCase();
+            if (!VALID_STATUSES.contains(filterStatus)) {
+                throw new BadRequestException("status phải là một trong: ACTIVE, OVERDUE, RETURNED");
+            }
+        }
+        String normalizedEmail = email == null ? "" : email.trim().toLowerCase();
+        LocalDate today = LocalDate.now();
+        List<ReaderLoanResponse> all = loanRepository.findByReaderEmailOrderByDueDateAscIdAsc(normalizedEmail)
+                .stream()
+                .map(l -> ReaderLoanResponse.from(l, today))
+                .toList();
+        if (filterStatus == null) {
+            return all;
+        }
+        String target = filterStatus;
+        return all.stream()
+                .filter(item -> item.status().equals(target))
+                .toList();
     }
 }
